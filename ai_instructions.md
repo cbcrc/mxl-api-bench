@@ -330,7 +330,10 @@ ring over deliberately bad data.
 
 ### 4. Payload fill and stamping
 
-`fill.mode` is one of `none`, `const` (with `byte`), or `ramp`.
+`fill.mode` is one of `none`, `const` (with `byte`), `ramp`, or `vstamp` (with `width`,
+v210 only). `vstamp` draws a scrolling luma ramp and burns the write time into the picture
+as 96 luma blocks, so it survives a video encoder. Its bit layout is a contract specified
+in README.md ("Visual stamp").
 
 `fill.stamp: true` additionally writes a 24-byte record at payload offset 0: a magic word,
 the grain index, and `mxlGetTime()` at the moment of the fill. Reader steps may set

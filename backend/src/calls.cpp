@@ -3,6 +3,7 @@
 
 #include "calls.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
@@ -585,6 +586,140 @@ namespace
         return result;
     }
 
+    // Visual stamp ("vstamp"): the write time burned into the picture as luma blocks, so
+    // it survives a video encoder where the 24-byte payload stamp does not. The bit layout
+    // is specified in README.md ("Visual stamp"); decoders behind an encoder depend on it.
+    constexpr uint16_t kVstampOne    = 940;  // 10-bit video-range white
+    constexpr uint16_t kVstampZero   = 64;   // 10-bit video-range black
+    constexpr uint32_t kVstampChroma = 512;  // neutral
+    constexpr size_t   kVstampCols   = 48;   // blocks per row; two rows carry 96 bits
+    constexpr uint8_t  kVstampSync   = 0xB2;
+
+    // CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final xor.
+    uint16_t crc16Ccitt(uint8_t const* data, size_t size)
+    {
+        uint16_t crc = 0xFFFF;
+        for (size_t i = 0; i < size; ++i)
+        {
+            crc ^= (uint16_t)(data[i] << 8);
+            for (int b = 0; b < 8; ++b)
+            {
+                crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+            }
+        }
+        return crc;
+    }
+
+    // One v210 line from a row of luma, chroma flat at neutral. Six pixels per four
+    // little-endian 32-bit words: Cb Y Cr | Y Cb Y | Cr Y Cb | Y Cr Y. A last partial
+    // group repeats the final pixel; `dst` must already hold zeroed line padding.
+    void packV210Line(uint16_t const* luma, size_t width, uint8_t* dst)
+    {
+        uint32_t const c = kVstampChroma;
+        for (size_t x = 0; x < width; x += 6)
+        {
+            uint32_t y[6];
+            for (size_t k = 0; k < 6; ++k)
+            {
+                y[k] = luma[std::min(x + k, width - 1)];
+            }
+            uint32_t const words[4] = {
+                c    | (y[0] << 10) | (c << 20),
+                y[1] | (c << 10)    | (y[2] << 20),
+                c    | (y[3] << 10) | (c << 20),
+                y[4] | (c << 10)    | (y[5] << 20)};
+            uint8_t* group = dst + (x / 6) * 16;
+            for (size_t w = 0; w < 4; ++w)
+            {
+                for (size_t b = 0; b < 4; ++b)
+                {
+                    group[w * 4 + b] = (uint8_t)(words[w] >> (8 * b));
+                }
+            }
+        }
+    }
+
+    // A luma sawtooth scrolled by the grain index -- motion, so an encoder has work to
+    // do -- then the stamp band over the top-left corner. The write time is read after
+    // the background and before the band that encodes it, and handed back in `writeNs`.
+    bool fillVstamp(json const& fill, uint8_t* payload, mxlGrainInfo const& grain,
+                    json& out, std::string& error, uint64_t& writeNs)
+    {
+        uint64_t width = 0;
+        if (!argUint64(fill, "width", width) || (width < 60) || ((width % 2) != 0))
+        {
+            error = "fill mode \"vstamp\" needs an even \"width\" >= 60, in pixels";
+            return false;
+        }
+        uint64_t barPx = 8;
+        if (fill.contains("bar_px_per_grain") && !argUint64(fill, "bar_px_per_grain", barPx))
+        {
+            error = "fill mode \"vstamp\": \"bar_px_per_grain\" must be a uint64";
+            return false;
+        }
+
+        size_t const stride = (size_t)((width + 47) / 48) * 128;
+        size_t const block  = (size_t)width / 60;
+        size_t const size   = (size_t)grain.grainSize;
+        if (((size % stride) != 0) || ((size / stride) < (2 * block)))
+        {
+            error = "fill mode \"vstamp\": a " + std::to_string(size) + "-byte grain is not "
+                    "whole v210 lines of width " + std::to_string(width) + " (stride " +
+                    std::to_string(stride) + "), at least " + std::to_string(2 * block) +
+                    " lines high";
+            return false;
+        }
+        size_t const height = size / stride;
+
+        std::vector<uint16_t> luma(width);
+        uint64_t const shift = grain.index * barPx;
+        for (size_t x = 0; x < width; ++x)
+        {
+            luma[x] = (uint16_t)(kVstampZero + ((x + shift) % 512) * (kVstampOne - kVstampZero) / 511);
+        }
+        std::vector<uint8_t> line(stride, 0);
+        packV210Line(luma.data(), width, line.data());
+        for (size_t y = 2 * block; y < height; ++y)
+        {
+            std::memcpy(payload + y * stride, line.data(), stride);
+        }
+
+        writeNs = mxlGetTime();
+        uint8_t bytes[12];
+        bytes[0] = kVstampSync;
+        for (size_t i = 0; i < 8; ++i)
+        {
+            bytes[1 + i] = (uint8_t)(writeNs >> (56 - 8 * i));  // big-endian
+        }
+        bytes[9] = (uint8_t)(grain.index & 0xFF);
+        uint16_t const crc = crc16Ccitt(bytes, 10);
+        bytes[10] = (uint8_t)(crc >> 8);
+        bytes[11] = (uint8_t)(crc & 0xFF);
+
+        for (size_t row = 0; row < 2; ++row)
+        {
+            std::vector<uint16_t> band = luma;
+            for (size_t col = 0; col < kVstampCols; ++col)
+            {
+                size_t const bit = row * kVstampCols + col;
+                bool const   one = ((bytes[bit / 8] >> (7 - (bit % 8))) & 1) != 0;
+                std::fill_n(band.begin() + (std::ptrdiff_t)(col * block), block,
+                            one ? kVstampOne : kVstampZero);
+            }
+            packV210Line(band.data(), width, line.data());
+            for (size_t y = row * block; y < (row + 1) * block; ++y)
+            {
+                std::memcpy(payload + y * stride, line.data(), stride);
+            }
+        }
+
+        out["width"]     = width;
+        out["height"]    = height;
+        out["block_px"]  = block;
+        out["vstamp_ns"] = nsText(writeNs);
+        return true;
+    }
+
     // Fill an open grain's payload and optionally stamp it. false on a bad spec, with
     // `out` describing what was actually written for the event.
     bool applyFill(json const& fill, uint8_t* payload, mxlGrainInfo const& grain,
@@ -599,6 +734,7 @@ namespace
         std::string const mode  = fill.value("mode", std::string{"none"});
         u_int64_t const   start = mxlGetTime();
         size_t const      size  = (size_t)grain.grainSize;
+        uint64_t          stampNs = 0;  // set by vstamp, so both stamps carry one time
 
         if (mode == "none")
         {
@@ -622,6 +758,13 @@ namespace
                 payload[i] = (uint8_t)i;    // wraps every 256 bytes, by design
             }
         }
+        else if (mode == "vstamp")
+        {
+            if (!fillVstamp(fill, payload, grain, out, error, stampNs))
+            {
+                return false;
+            }
+        }
         else
         {
             error = "unknown fill mode: " + mode;
@@ -635,7 +778,8 @@ namespace
         {
             // After the fill, never before -- a memset would erase it. That is the M5
             // lesson, and it is the whole reason this is one function and not two.
-            PayloadStamp const stamp{kStampMagic, grain.index, mxlGetTime()};
+            PayloadStamp const stamp{kStampMagic, grain.index,
+                                     (stampNs != 0) ? stampNs : mxlGetTime()};
             std::memcpy(payload, &stamp, sizeof(stamp));
 
             out["stamp"]    = true;
@@ -955,7 +1099,7 @@ namespace
                 {"index", "uint64", true, "Grain index to open"},
                 {"store_as", "handle", true, "Registry name to cache the open grain under"},
                 {"fill", "object", false,
-                 "{\"mode\":\"none|const|ramp\", \"byte\":0-255, \"stamp\":true}"}},
+                 "{\"mode\":\"none|const|ramp|vstamp\", \"byte\":0-255, \"width\":px, \"stamp\":true}"}},
             [](Registry& registry, json const& args)
             {
                 std::string const writerName = argString(args, "writer");
