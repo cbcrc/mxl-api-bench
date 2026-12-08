@@ -99,6 +99,33 @@ rebuild.
 | `08`, `10`, `11-transit-local-*` | Transit timing: lane A writes 1080p29.97 v210 for 20 min and stamps `mxlGetTime()` into each grain; lane B reads every grain at commit and reports `transit_ms`, plus `touch_ms` for walking the payload (`08` lines, `10` stamp only, `11` full copy). Analyse with `mxl-transit-stats.py` |
 | `09-transit-remote-reader` | The reader half of `08`/`10`/`11`, for a second host that receives the flow over MXL fabrics. Cross-host `transit_ms` is only meaningful with both clocks on PTP |
 | `12-transit-local-copy-2160p-lag3` | The cross-NUMA measurement: `11` at 2160p, with lane B copying the grain three behind the head (head-3). 66 MB of newer writes evict that grain from a 30 MB L3, so the copy comes from DRAM. Run the writer and the reader in separate instances on different NUMA nodes ([`numa-results.md`](./numa-results.md), [`numa-guide.md`](./numa-guide.md)) |
+| `13-visual-stamp-1080p` | One hour of `10` with fill mode `vstamp`: the write time is also burned into the picture (see [Visual stamp](#visual-stamp)), so a consumer behind a video encoder — a WebRTC or MoQ player, say — can time the same grain all the way to its screen |
+
+## Visual stamp
+
+The 24-byte payload stamp does not survive a video encoder. Fill mode `vstamp`
+(`{"mode":"vstamp","width":1920,"stamp":true}`, v210 only) draws one that does.
+The picture is a luma ramp (512 px period) scrolled `bar_px_per_grain` pixels per grain
+(default 8), so an encoder has motion to code. Over its top-left corner sits a band of
+2 rows × 48 square blocks, `block = width / 60` pixels each (32 at 1920), carrying 96 bits.
+The write time is read once, after the background and before the band. With
+`"stamp": true` the 24-byte stamp carries the same time, so the two can be checked
+against each other.
+
+| Bits | Field |
+|---|---|
+| 0–7 | sync `0xB2` |
+| 8–71 | `mxlGetTime()` at the fill, TAI ns since the SMPTE ST 2059 epoch, big-endian |
+| 72–79 | grain index, low byte (spots drops and repeats) |
+| 80–95 | CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`) over bytes 0–9 |
+
+Bit `i` (most significant bit of byte 0 first) is block `i % 48` of row `i / 48`. A 1 is
+luma 940, a 0 is luma 64, chroma neutral. Decode by sampling each block's centre and
+thresholding at mid-grey. That survives scaling, 4:2:0 and any reasonable bitrate.
+
+`mxlGetTime()` reads `CLOCK_TAI`. That clock equals `CLOCK_REALTIME` unless chrony or
+`ptp4l` has set the kernel TAI offset. A consumer comparing the stamp with a wall clock
+(`Date.now()`) must measure `CLOCK_TAI − CLOCK_REALTIME` on the host, not assume 37 s.
 
 ## Configuration
 

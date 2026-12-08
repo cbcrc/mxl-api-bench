@@ -47,6 +47,8 @@ const stepHelp = {
   fill: "How the payload is written before commit. `none` leaves whatever the previous " +
         "occupant of that ring slot left behind.",
   byte: "0-255, memset over the whole grain. ~180 us for a 5.5 MB v210 grain @1920x1080p29.97",
+  width: "Frame width in pixels for `vstamp` (v210 only): a scrolling luma ramp with the write " +
+         "time burned into the top-left corner as 96 luma blocks. Survives a video encoder.",
   stamp: "Write the 24-byte magic/index/write-time stamp at offset 0, after the fill -- " +
          "a memset would erase it. It is what makes true propagation delay measurable.",
   timing: "When this step runs. `delay` waits N ms from the previous step; `pace` aims at " +
@@ -303,6 +305,7 @@ export default function Builder({ state }) {
       if (fills) {
         body.fill = { mode: step.fillMode ?? "none"};
         if (body.fill.mode === "const") body.fill.byte = Number(step.fillByte ?? 0);
+        if (body.fill.mode === "vstamp") body.fill.width = Number(step.fillWidth ?? 1920);
         if (step.stamp) body.fill.stamp = true;
       }
       if ((timing === "delay") && step.delay) body.delay_before_ms = Number(step.delay);
@@ -493,12 +496,16 @@ export default function Builder({ state }) {
                 <label style={labelStyle} title={stepHelp.fill}>fill{" "}
                   <select value={step.fillMode ?? "none"} style={inputStyle}
                           onChange={(e) => setField("fillMode", e.target.value)}>
-                    {["none", "const", "ramp"].map((m) => <option key={m} value={m}>{m}</option>)}
+                    {["none", "const", "ramp", "vstamp"].map((m) => <option key={m} value={m}>{m}</option>)}
                   </select></label>
                   {step.fillMode === "const" &&
                     <label style={labelStyle} title={stepHelp.byte}>byte{" "}
                       <input value={step.fillByte ?? ""} style={{ ...inputStyle, width: "4rem" }}
                              onChange={(e) => setField("fillByte", e.target.value)} /></label>}
+                  {step.fillMode === "vstamp" &&
+                    <label style={labelStyle} title={stepHelp.width}>width{" "}
+                      <input value={step.fillWidth ?? "1920"} style={{ ...inputStyle, width: "5rem" }}
+                             onChange={(e) => setField("fillWidth", e.target.value)} /></label>}
                   <label style={labelStyle} title={stepHelp.stamp}>stamp{" "}
                     <input type="checkbox" checked={step.stamp ?? false}
                            onChange={(e) => setField("stamp", e.target.checked)} /></label>
